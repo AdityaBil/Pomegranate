@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { SoundEngine } from '../audio/SoundEngine';
-import type { Stage, UiState } from '../types';
+import type { InteractionMode, Stage, UiState } from '../types';
 import { BackgroundLattice } from './BackgroundLattice';
 import { Droplets } from './Droplets';
 import { createStudioEnvironment } from './environment';
 import { FloorStage } from './FloorStage';
+import { FreeKnifeController, type FreeKnifeCallbacks } from './FreeKnifeController';
 import {
   BASE_BOTTOM,
+  bodyRadius,
   buildBaseGeometry,
   buildCapGeometry,
   buildCrownGeometry,
@@ -20,6 +22,8 @@ import {
   FRUIT_Y,
   hingeFor,
   sectorCenter,
+  SECTOR_SPAN,
+  shellOffsetAt,
   type PetalBuild,
 } from './fruitGeometry';
 import { buildKnife, KNIFE_PIVOT_X } from './knife';
@@ -36,8 +40,10 @@ import {
   createSideMaterial,
   type FruitMaterials,
 } from './materials';
+import { mergePartsToUnified, sliceUnifiedGeometry, type SliceSourcePart } from './meshSlicer';
 import { ParticleNebula } from './ParticleNebula';
 import { PostFX } from './PostFX';
+import { SeedPicker, type SeedPickerCallbacks } from './SeedPicker';
 import {
   createContactShadowTexture,
   createPithDiskTexture,
@@ -56,6 +62,9 @@ const AR_CRUSH = 3;
 const AR_HIDDEN = 4;
 const AR_EXPLODE = 5;
 const AR_CAM = 6;
+const AR_GRABBED = 7;
+
+const MAX_SLICE_CHUNKS = 6;
 
 const SLICE_DURATION = 2.05;
 const MAX_DT = 1 / 30;
@@ -68,6 +77,7 @@ const CAP_REST_NARROW = new THREE.Vector3(1.34, FLOOR_LOCAL + 0.78, -0.85);
 const CAP_REST_EULER = new THREE.Euler(-2.6, 0.4, 0.14);
 
 const _m4 = new THREE.Matrix4();
+const _m4Inv = new THREE.Matrix4();
 const _q = new THREE.Quaternion();
 const _q2 = new THREE.Quaternion();
 const _v = new THREE.Vector3();
@@ -77,16 +87,35 @@ const _p = new THREE.Vector3();
 const _e = new THREE.Euler();
 const _camDir = new THREE.Vector3();
 const _ray = new THREE.Raycaster();
+const _unwarped = new THREE.Vector2();
 const _sample = new THREE.Vector3();
 const _col = new THREE.Color();
 const _far = new THREE.Vector3(99, 99, 99);
+const _cutPlane = new THREE.Plane();
+const _localPlane = new THREE.Plane();
 
 export interface EngineOptions {
   onReady: () => void;
   onState: (state: UiState) => void;
-  onExplodeBurst: () => void;
+  onExplodeBurst: (snapshotUrl: string | null) => void;
   onContextLost: () => void;
   onFirstInteraction: () => void;
+}
+
+interface SliceChunk {
+  id: number;
+  mesh: THREE.Mesh;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  quat: THREE.Quaternion;
+  angVel: THREE.Vector3;
+  settled: boolean;
+  anchored: boolean;
+  halfHeight: number;
+  radius: number;
+  localCenter: THREE.Vector3;
+  triCount: number;
+  bobPhase: number;
 }
 
 interface PetalRT {
@@ -168,6 +197,25 @@ export class PomegranateExperience {
   private arilIntact!: Uint8Array;
   private arilCrushT!: Float32Array;
   private arilRestT!: Float32Array;
+  private arilChunk!: Int16Array;
+  private arilChunkLocalPos: THREE.Vector3[] = [];
+  private arilChunkLocalQuat: THREE.Quaternion[] = [];
+
+  // modular interaction subsystems
+  private seedPicker!: SeedPicker;
+  private freeKnife!: FreeKnifeController;
+  private sliceMats: THREE.Material[] = [];
+  private chunks: SliceChunk[] = [];
+  private chunkNextId = 1;
+  private customSliced = false;
+  private capIncludedInChunks = false;
+  private mode: InteractionMode = 'orbit';
+  private seedsPicked = 0;
+  private cutsMade = 0;
+  private pendingSnapshot = false;
+  private coarsePointer = false;
+  private rightDragging = false;
+  private shiftGrabbing = false;
 
   private shardMesh!: THREE.InstancedMesh;
   private shardBase: THREE.Vector3[] = [];
@@ -294,6 +342,7 @@ export class PomegranateExperience {
     this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
     this.reducedMotion = this.mq.matches;
     const coarse = window.matchMedia('(pointer: coarse)').matches;
+    this.coarsePointer = coarse;
     const cores = navigator.hardwareConcurrency ?? 8;
     this.lowPower = coarse || window.innerWidth < 820 || cores <= 4;
     this.arilTarget = this.lowPower ? (window.innerWidth < 600 ? 384 : 468) : 560;
@@ -317,6 +366,8 @@ export class PomegranateExperience {
       antialias: false,
       alpha: true,
       powerPreference: 'high-performance',
+      // Stencil stays disabled: free-cut cross-section caps are real triangulated
+      // geometry (meshSlicer.ts) so chunks cast true tumbling shadows with zero stencil artifacts.
       stencil: false,
     });
     this.renderer.setClearColor(0x000000, 0);
@@ -476,6 +527,8 @@ export class PomegranateExperience {
     this.arilIntact = new Uint8Array(this.arilCount);
     this.arilCrushT = new Float32Array(this.arilCount);
     this.arilRestT = new Float32Array(this.arilCount);
+    this.arilChunk = new Int16Array(this.arilCount);
+    this.arilChunk.fill(-1);
     const seedCol = new THREE.Color();
     for (let i = 0; i < this.arilCount; i++) {
       const seed = layout[i];
@@ -486,21 +539,36 @@ export class PomegranateExperience {
       this.arilPos.push(new THREE.Vector3(seed.position.x, seed.position.y + FRUIT_Y, seed.position.z));
       this.arilVel.push(new THREE.Vector3());
       this.arilAngVel.push(new THREE.Vector3());
+      this.arilChunkLocalPos.push(seed.position.clone());
+      this.arilChunkLocalQuat.push(seed.quat.clone());
       this.arilOuter.setColorAt(i, seed.color);
       seedCol.setHSL(0.02 + this.rng() * 0.025, 0.42 + this.rng() * 0.2, 0.72 + this.rng() * 0.15, THREE.SRGBColorSpace);
       this.arilInner.setColorAt(i, seedCol);
     }
     if (this.arilOuter.instanceColor) this.arilOuter.instanceColor.needsUpdate = true;
     if (this.arilInner.instanceColor) this.arilInner.instanceColor.needsUpdate = true;
+
+    // Shared material palette indexed by SLICE_MAT_* for arbitrary-plane sliced chunks
+    this.sliceMats = [
+      this.mats.rind,
+      this.mats.pith,
+      this.mats.cut,
+      this.mats.side,
+      this.mats.membrane,
+      this.mats.crown,
+      this.mats.pithDisk,
+    ];
+    this.seedPicker = new SeedPicker(scene, arilGeo);
     this.updateArilMatrices(0);
 
     // explosion debris: small rind-and-pith shards
     this.initShards();
 
-    // knife
+    // knife + free-motion controller
     const knife = buildKnife(woodTex);
     this.knifeGroup = knife.group;
     scene.add(this.knifeGroup);
+    this.freeKnife = new FreeKnifeController(scene, this.knifeGroup);
     this.disposables.push(knife.handleTex);
     this.knifeGroup.traverse((o) => {
       const mesh = o as THREE.Mesh;
@@ -632,15 +700,208 @@ export class PomegranateExperience {
     this.emitState();
   };
 
+  private getUnwarpedNdc(nx: number, ny: number, out = _unwarped): THREE.Vector2 {
+    return this.post ? this.post.unwarpNdc(nx, ny, out) : out.set(nx, ny);
+  }
+
+  private getSeedPickerCallbacks(): SeedPickerCallbacks {
+    return {
+      getArilCount: () => this.arilCount,
+      isArilPickable: (i: number) => {
+        if (this.exploding || this.stage === 'exploded' || this.disintegrating || this.erode > 0.001) return false;
+        const st = this.arilState[i];
+        if (st === AR_FALL || st === AR_REST || st === AR_GRABBED) return true;
+        if (st === AR_IN) {
+          // Allow plucking exposed seeds when sliced/bloomed/empty or bound to a free-cut chunk
+          return this.stage !== 'whole' || this.customSliced || this.arilChunk[i] >= 0;
+        }
+        return false;
+      },
+      getArilWorldTransform: (i: number, pos: THREE.Vector3, quat: THREE.Quaternion, scale: THREE.Vector3) => {
+        const st = this.arilState[i];
+        if (st === AR_GRABBED) {
+          pos.copy(this.seedPicker.heldPos);
+          quat.copy(this.seedPicker.heldTiltQuat);
+          scale.copy(this.arilScale[i]);
+          return;
+        }
+        if (st === AR_IN) {
+          const cid = this.arilChunk[i];
+          if (cid >= 0) {
+            const chunk = this.chunks.find((c) => c.id === cid);
+            if (chunk) {
+              pos.copy(this.arilChunkLocalPos[i]).applyQuaternion(chunk.quat).add(chunk.pos);
+              quat.copy(chunk.quat).multiply(this.arilChunkLocalQuat[i]);
+              scale.copy(this.arilScale[i]);
+              return;
+            }
+          }
+          const bob = this.fruitGroup.position.y - FRUIT_Y;
+          pos.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y + bob, this.arilBase[i].z);
+          quat.copy(this.arilBaseQuat[i]);
+          scale.copy(this.arilScale[i]);
+          return;
+        }
+        pos.copy(this.arilPos[i]);
+        quat.copy(this.arilDynQuat[i]);
+        scale.copy(this.arilScale[i]);
+      },
+      onGrabStart: (i: number, pos: THREE.Vector3) => {
+        this.sound.ensure();
+        this.sound.pick();
+        this.markInteracted();
+        this.arilChunk[i] = -1;
+        this.arilState[i] = AR_GRABBED;
+        this.arilPos[i].copy(pos);
+        this.arilVel[i].set(0, 0, 0);
+        this.seedsPicked++;
+        this.updateCursor();
+        this.emitState();
+      },
+      onGrabRelease: (i: number, pos: THREE.Vector3, vel: THREE.Vector3) => {
+        this.sound.ensure();
+        const speed = vel.length();
+        this.sound.release(speed / 4.5);
+        this.arilState[i] = AR_FALL;
+        this.arilPos[i].copy(pos);
+        this.arilVel[i].copy(vel);
+        this.arilAngVel[i].set(
+          (this.rng() - 0.5) * 6 + vel.z * 1.4,
+          (this.rng() - 0.5) * 6,
+          (this.rng() - 0.5) * 6 - vel.x * 1.4,
+        );
+        // Hard downward flings crush on impact for extra tactile payoff!
+        const hardFling = speed > 4.2 || vel.y < -2.6;
+        this.arilIntact[i] = hardFling ? 0 : 1;
+        this.arilBounce[i] = hardFling ? 0 : 1;
+        this.arilRestT[i] = 0;
+        this.arilCrushT[i] = 0;
+        this.shiftGrabbing = false;
+        this.updateCursor();
+        this.emitState();
+      },
+      onHoverChange: () => {
+        this.updateCursor();
+      },
+    };
+  }
+
+  private getFreeKnifeCallbacks(): FreeKnifeCallbacks {
+    return {
+      getCutTargets: () => {
+        if (this.exploding || this.stage === 'exploded' || this.disintegrating || this.erode > 0.001) return [];
+        if (this.customSliced) return this.chunks.map((c) => c.mesh);
+        const list: THREE.Object3D[] = [this.baseMesh];
+        for (const p of this.petals) list.push(p.mesh);
+        if (this.capMode === 'closed') {
+          list.push(this.capMesh, this.crownMesh);
+        }
+        return list;
+      },
+      getFruitCenter: (out: THREE.Vector3) => {
+        if (this.customSliced && this.chunks.length > 0) {
+          const anchor = this.chunks.find((c) => c.anchored) ?? this.chunks[0];
+          return out.copy(anchor.pos).add(anchor.localCenter.clone().applyQuaternion(anchor.quat));
+        }
+        return out.set(0, this.fruitGroup.position.y + 0.05, 0);
+      },
+      onContactRind: (worldPt: THREE.Vector3, speed: number) => {
+        this.shakeAmt = Math.max(this.shakeAmt, 0.014 + speed * 0.02);
+        this.addPulse(0.012 + speed * 0.018);
+        const n = 2 + Math.floor(speed * 4);
+        for (let i = 0; i < n; i++) {
+          this.droplets.spawn(
+            worldPt.x + (this.rng() - 0.5) * 0.14,
+            worldPt.y + (this.rng() - 0.5) * 0.14,
+            worldPt.z + (this.rng() - 0.5) * 0.14,
+            (this.rng() - 0.5) * 1.6,
+            0.3 + this.rng() * 1.1,
+            (this.rng() - 0.5) * 1.6,
+            3.2 + this.rng() * 4.2,
+            0.32 + this.rng() * 0.34,
+            this.dropletColors[Math.floor(this.rng() * this.dropletColors.length)],
+          );
+        }
+      },
+      onExecuteCut: (planePoint: THREE.Vector3, planeNormal: THREE.Vector3, swipeSpeed: number) => {
+        return this.executeFreeCut(planePoint, planeNormal, swipeSpeed);
+      },
+      onAngleChange: () => {
+        this.emitState();
+      },
+      onBladeSoundStart: () => {
+        this.sound.ensure();
+        this.sound.startBladeLoop();
+      },
+      onBladeSoundUpdate: (speed: number, cuttingRind: boolean) => {
+        this.sound.updateBladeLoop(speed, cuttingRind);
+      },
+      onBladeSoundStop: () => {
+        this.sound.stopBladeLoop();
+      },
+    };
+  }
+
+  private updateCursor() {
+    const c = this.renderer.domElement;
+    if (this.rightDragging || this.dragging) {
+      c.style.cursor = 'grabbing';
+      return;
+    }
+    if (this.mode === 'pick') {
+      if (this.seedPicker.isHolding) c.style.cursor = 'grabbing';
+      else if (this.seedPicker.hoveredIndex >= 0) c.style.cursor = 'grab';
+      else c.style.cursor = 'default';
+      return;
+    }
+    if (this.mode === 'knife') {
+      c.style.cursor = 'crosshair';
+      return;
+    }
+    c.style.cursor = 'grab';
+  }
+
   private onPointerDown = (e: PointerEvent) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    this.sound.ensure();
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const nx = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+    const ny = clamp(-(((e.clientY - rect.top) / rect.height) * 2 - 1), -1, 1);
+    this.pointerNdcX = nx;
+    this.pointerNdcY = ny;
+    this.pointerInCanvas = true;
+    const unwarped = this.getUnwarpedNdc(nx, ny);
+
     try {
       this.renderer.domElement.setPointerCapture(e.pointerId);
     } catch {
       /* ignore */
     }
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (this.pointers.size === 1) {
+
+    // Multi-touch always orbits/zooms smoothly regardless of active mode
+    if (this.pointers.size === 2) {
+      if (this.seedPicker.isHolding) this.seedPicker.release(this.getSeedPickerCallbacks());
+      if (this.freeKnife.swiping) {
+        this.freeKnife.swiping = false;
+        this.sound.stopBladeLoop();
+      }
+      this.dragging = false;
+      this.rightDragging = false;
+      this.moved = true;
+      const pts = [...this.pointers.values()];
+      this.pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
+      this.pinchStartZoom = this.targetZoom;
+      this.lastX = (pts[0].x + pts[1].x) * 0.5;
+      this.lastY = (pts[0].y + pts[1].y) * 0.5;
+      this.lastT = performance.now();
+      return;
+    }
+
+    if (this.pointers.size > 1) return;
+
+    // Right-mouse drag orbits the camera in ANY mode (ergonomic pick/knife alignment!)
+    if (e.pointerType === 'mouse' && e.button === 2) {
+      this.rightDragging = true;
       this.dragging = true;
       this.moved = false;
       this.downX = e.clientX;
@@ -653,35 +914,106 @@ export class PomegranateExperience {
       this.dragVY = 0;
       this.throwTheta = 0;
       this.throwPhi = 0;
-    } else if (this.pointers.size === 2) {
-      this.dragging = false;
-      this.moved = true;
-      const pts = [...this.pointers.values()];
-      this.pinchStartDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
-      this.pinchStartZoom = this.targetZoom;
+      this.updateCursor();
+      return;
     }
+
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    // Single-seed picking (in Pick mode, OR Shift+grab in Orbit mode)
+    const allowShiftPick = this.mode === 'orbit' && e.shiftKey && (this.stage !== 'whole' || this.customSliced);
+    if ((this.mode === 'pick' || allowShiftPick) && !this.exploding && this.stage !== 'exploded' && !this.disintegrating && !this.slicing && !this.busy) {
+      const grabbed = this.seedPicker.tryGrab(unwarped, nx, ny, this.camera, this.arilOuter, this.getSeedPickerCallbacks(), this.coarsePointer || e.pointerType === 'touch');
+      if (grabbed) {
+        this.shiftGrabbing = allowShiftPick;
+        this.dragging = false;
+        this.moved = false;
+        this.updateCursor();
+        return;
+      }
+      // In Pick mode, clicking empty space does not drag-rotate the camera unexpectedly
+      if (this.mode === 'pick') {
+        this.dragging = false;
+        return;
+      }
+    }
+
+    // Free-motion manual knife swipe
+    if (this.mode === 'knife' && !this.exploding && this.stage !== 'exploded' && !this.disintegrating && !this.slicing && !this.busy) {
+      this.freeKnife.onPointerDown(unwarped, this.camera, this.getFreeKnifeCallbacks());
+      this.dragging = false;
+      this.markInteracted();
+      return;
+    }
+
+    // Default Orbit mode
+    this.dragging = true;
+    this.rightDragging = false;
+    this.moved = false;
+    this.downX = e.clientX;
+    this.downY = e.clientY;
+    this.downTime = performance.now();
+    this.lastX = e.clientX;
+    this.lastY = e.clientY;
+    this.lastT = performance.now();
+    this.dragVX = 0;
+    this.dragVY = 0;
+    this.throwTheta = 0;
+    this.throwPhi = 0;
+    this.updateCursor();
   };
 
   private onPointerMove = (e: PointerEvent) => {
     const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointerNdcX = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
-    this.pointerNdcY = clamp(-(((e.clientY - rect.top) / rect.height) * 2 - 1), -1, 1);
+    const nx = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+    const ny = clamp(-(((e.clientY - rect.top) / rect.height) * 2 - 1), -1, 1);
+    this.pointerNdcX = nx;
+    this.pointerNdcY = ny;
     this.pointerInCanvas = true;
+    const unwarped = this.getUnwarpedNdc(nx, ny);
 
     const p = this.pointers.get(e.pointerId);
-    if (!p) return;
-    p.x = e.clientX;
-    p.y = e.clientY;
+    if (p) {
+      p.x = e.clientX;
+      p.y = e.clientY;
+    }
 
+    // Two-finger pinch zoom + gentle pan orbit
     if (this.pointers.size >= 2) {
       const pts = [...this.pointers.values()];
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1;
       this.targetZoom = clamp((this.pinchStartZoom * this.pinchStartDist) / dist, 0.46, 1.8);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      this.targetTheta -= (midX - this.lastX) * 0.0045;
+      this.targetPhi = clamp(this.targetPhi - (midY - this.lastY) * 0.0032, 0.55, 1.72);
+      this.lastX = midX;
+      this.lastY = midY;
       this.moved = true;
       this.markInteracted();
       return;
     }
-    if (!this.dragging) return;
+
+    // Active seed drag
+    if (this.seedPicker.isHolding && !this.rightDragging) {
+      this.seedPicker.dragMove(unwarped, this.camera);
+      this.markInteracted();
+      return;
+    }
+
+    // Active knife tracking / swipe
+    if (this.mode === 'knife' && !this.rightDragging) {
+      this.freeKnife.onPointerMove(unwarped, this.camera, this.getFreeKnifeCallbacks());
+      return;
+    }
+
+    // Seed hover feedback
+    if ((this.mode === 'pick' || (this.mode === 'orbit' && e.shiftKey)) && !this.dragging) {
+      this.seedPicker.onHover(unwarped, nx, ny, this.camera, this.arilOuter, this.getSeedPickerCallbacks(), this.coarsePointer, true);
+      return;
+    }
+
+    if (!p || !this.dragging) return;
 
     const now = performance.now();
     const dx = e.clientX - this.lastX;
@@ -724,25 +1056,54 @@ export class PomegranateExperience {
     }
     if (this.pointers.size > 0) return;
 
+    if (this.seedPicker.isHolding && !this.rightDragging) {
+      this.seedPicker.release(this.getSeedPickerCallbacks());
+      this.updateCursor();
+      return;
+    }
+
+    if (this.mode === 'knife' && this.freeKnife.swiping && !this.rightDragging) {
+      this.freeKnife.onPointerUp(this.camera, this.getFreeKnifeCallbacks());
+      this.updateCursor();
+      return;
+    }
+
+    const wasRight = this.rightDragging;
     const wasDragging = this.dragging;
     const didMove = this.moved;
     const dur = performance.now() - this.downTime;
     this.dragging = false;
+    this.rightDragging = false;
+    this.updateCursor();
     if (wasDragging && didMove) {
       this.throwTheta = clamp(-this.dragVX * 0.0058 * 0.16, -2.4, 2.4);
       this.throwPhi = clamp(-this.dragVY * 0.004 * 0.14, -0.9, 0.9);
       return;
     }
-    if (wasDragging && !didMove && dur < 520) this.handleCanvasClick(e);
+    if (!wasRight && this.mode === 'orbit' && wasDragging && !didMove && dur < 520) this.handleCanvasClick(e);
   };
 
   private onPointerLeave = () => {
-    if (this.pointers.size === 0) this.pointerInCanvas = false;
+    if (this.pointers.size === 0) {
+      this.pointerInCanvas = false;
+      this.seedPicker.onHover(_unwarped, 0, 0, this.camera, this.arilOuter, this.getSeedPickerCallbacks(), this.coarsePointer, false);
+    }
   };
 
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
     this.markInteracted();
+    // While holding a seed, wheel nudges it closer/farther in 3D space
+    if (this.seedPicker.isHolding) {
+      const unwarped = this.getUnwarpedNdc(this.pointerNdcX, this.pointerNdcY);
+      this.seedPicker.nudgeDepth(e.deltaY * -0.0032, unwarped, this.camera);
+      return;
+    }
+    // In Free Knife mode, wheel rotates blade angle smoothly through 360°
+    if (this.mode === 'knife' && !e.ctrlKey) {
+      this.freeKnife.rotateAngle(clamp(e.deltaY * 0.14, -22, 22), this.getFreeKnifeCallbacks());
+      return;
+    }
     this.targetZoom = clamp(this.targetZoom * Math.exp(e.deltaY * 0.0011), 0.46, 1.8);
     if (Math.abs(e.deltaY) > 20) this.addPulse(0.012);
   };
@@ -750,10 +1111,12 @@ export class PomegranateExperience {
   private handleCanvasClick(e: PointerEvent) {
     if (this.exploding || this.stage === 'exploded' || this.slicing || this.busy) return;
     if (this.disintegrating || this.erode > 0.001 || this.swirl > 0.001) return;
+    if (this.customSliced) return;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
-    _ray.setFromCamera(new THREE.Vector2(nx, ny), this.camera);
+    const unwarped = this.getUnwarpedNdc(nx, ny);
+    _ray.setFromCamera(unwarped, this.camera);
     const targets: THREE.Object3D[] = [this.baseMesh, this.capMesh, this.crownMesh];
     for (const p of this.petals) targets.push(p.mesh);
     if (this.stage !== 'whole') targets.push(this.arilOuter);
@@ -772,10 +1135,63 @@ export class PomegranateExperience {
 
   // ───────────────────────────── public API ─────────────────────────────
 
+  setMode(mode: InteractionMode) {
+    this.sound.ensure();
+    if (this.mode === mode) return;
+    if (this.seedPicker.isHolding) this.seedPicker.release(this.getSeedPickerCallbacks());
+    if (this.mode === 'knife') {
+      this.freeKnife.deactivate(this.getFreeKnifeCallbacks());
+    }
+    this.mode = mode;
+    this.markInteracted();
+    this.sound.ui();
+    if (mode === 'knife' && !this.exploding && this.stage !== 'exploded' && !this.disintegrating) {
+      this.freeKnife.activate(this.camera, this.getActiveFruitCenter(_v));
+    }
+    this.updateCursor();
+    this.emitState();
+  }
+
+  getMode(): InteractionMode {
+    return this.mode;
+  }
+
+  isHoldingSeed(): boolean {
+    return this.seedPicker.isHolding;
+  }
+
+  rotateKnifeAngle(deltaDeg: number) {
+    if (this.mode !== 'knife') return;
+    this.freeKnife.rotateAngle(deltaDeg, this.getFreeKnifeCallbacks());
+  }
+
+  setKnifeAngleDeg(deg: number) {
+    this.freeKnife.setAngleDeg(deg, this.getFreeKnifeCallbacks());
+  }
+
+  nudgeSeedDepth(delta: number) {
+    if (!this.seedPicker.isHolding) return;
+    const unwarped = this.getUnwarpedNdc(this.pointerNdcX, this.pointerNdcY);
+    this.seedPicker.nudgeDepth(delta, unwarped, this.camera);
+  }
+
+  private getActiveFruitCenter(out: THREE.Vector3) {
+    if (this.customSliced && this.chunks.length > 0) {
+      const anchor = this.chunks.find((c) => c.anchored) ?? this.chunks[0];
+      return out.copy(anchor.pos).add(anchor.localCenter.clone().applyQuaternion(anchor.quat));
+    }
+    return out.set(0, this.fruitGroup.position.y + 0.05, 0);
+  }
+
   sliceOrPeel() {
     this.sound.ensure();
     if (this.disintegrating || this.erode > 0.001 || this.swirl > 0.001) return;
     if (this.exploding || this.stage === 'exploded' || this.slicing || this.busy) return;
+    if (this.customSliced) {
+      // Gently shake all remaining bound seeds out of free-cut chunks
+      this.startShake();
+      return;
+    }
     this.markInteracted();
     this.sound.ui();
     if (this.stage === 'whole') {
@@ -801,6 +1217,8 @@ export class PomegranateExperience {
     if (this.exploding || this.stage === 'exploded' || this.slicing || this.busy) return;
     if (this.disintegrating || this.erode > 0.001 || this.swirl > 0.001) return;
     this.markInteracted();
+    if (this.seedPicker.isHolding) this.seedPicker.release(this.getSeedPickerCallbacks());
+    if (this.mode === 'knife') this.freeKnife.deactivate(this.getFreeKnifeCallbacks());
     this.busy = true;
     this.exploding = true;
     this.explodeBurst = false;
@@ -823,13 +1241,17 @@ export class PomegranateExperience {
     this.autoRotate = 0;
     if (on) {
       if (this.erode > 0.001 || this.swirl > 0.001) return;
+      if (this.seedPicker.isHolding) this.seedPicker.release(this.getSeedPickerCallbacks());
+      if (this.mode === 'knife') this.freeKnife.deactivate(this.getFreeKnifeCallbacks());
       this.shakeT = -1;
       this.releaseQueue.length = 0;
       this.delayed.length = 0;
-      this.fruitGroup.position.set(0, FRUIT_Y, 0);
-      this.fruitGroup.rotation.set(0, 0, 0);
-      this.fruitGroup.scale.set(1, 1, 1);
-      this.forcePetalTransforms();
+      if (!this.customSliced) {
+        this.fruitGroup.position.set(0, FRUIT_Y, 0);
+        this.fruitGroup.rotation.set(0, 0, 0);
+        this.fruitGroup.scale.set(1, 1, 1);
+        this.forcePetalTransforms();
+      }
       this.updateArilMatrices(0);
       this.scene.updateMatrixWorld(true);
       this.buildParticleSnapshot(this.particleCap);
@@ -846,14 +1268,35 @@ export class PomegranateExperience {
       this.disintegrating = false;
       this.setFruitShadows(true);
       this.lattice.setFlow(0);
+      if (this.mode === 'knife') this.freeKnife.activate(this.camera, this.getActiveFruitCenter(_v));
       this.sound.disintegrate(false);
       this.emitState();
     }
   }
 
+  private clearChunks() {
+    for (const c of this.chunks) {
+      c.mesh.removeFromParent();
+      c.mesh.geometry.dispose();
+    }
+    this.chunks.length = 0;
+    this.customSliced = false;
+    this.capIncludedInChunks = false;
+    this.arilChunk.fill(-1);
+  }
+
   resetAll() {
     this.sound.ensure();
     this.sound.wipe();
+    this.sound.stopBladeLoop();
+    this.sound.stopSlurpLoop();
+    this.seedPicker.cancel();
+    this.freeKnife.deactivate(this.getFreeKnifeCallbacks());
+    this.clearChunks();
+    this.seedsPicked = 0;
+    this.cutsMade = 0;
+    this.pendingSnapshot = false;
+    this.shiftGrabbing = false;
     this.slicing = false;
     this.busy = false;
     this.knifeActive = false;
@@ -889,6 +1332,12 @@ export class PomegranateExperience {
     this.fruitGroup.rotation.set(0, 0, 0);
     this.fruitGroup.scale.set(1, 1, 1);
     this.baseMesh.visible = true;
+    for (const p of this.petals) {
+      p.pivot.visible = true;
+      p.mesh.visible = true;
+      p.septa.visible = true;
+    }
+    this.capGroup.visible = true;
     this.setFruitShadows(true);
 
     for (const p of this.petals) {
@@ -931,6 +1380,10 @@ export class PomegranateExperience {
     this.floor.clear();
     this.floor.setContact(1, 1);
     this.droplets.clear();
+    if (this.mode === 'knife') {
+      this.freeKnife.activate(this.camera, this.getActiveFruitCenter(_v));
+    }
+    this.updateCursor();
     this.emitState();
   }
 
@@ -981,19 +1434,372 @@ export class PomegranateExperience {
   }
 
   private startShake() {
-    if (this.stage !== 'empty') return;
+    if (!this.customSliced && this.stage !== 'empty') return;
     this.shakeT = 0;
     this.shakeCount++;
     const chunks = [96, 78, 999];
     this.releaseArils(chunks[Math.min(this.shakeCount - 1, 2)], 1.0, true);
-    for (const p of this.petals) {
-      if (p.angle > 1.5) p.vel += Math.sin(p.index * 2.1 + this.shakeCount) * 0.5 + 0.22;
+    if (!this.customSliced) {
+      for (const p of this.petals) {
+        if (p.angle > 1.5) p.vel += Math.sin(p.index * 2.1 + this.shakeCount) * 0.5 + 0.22;
+      }
+    } else {
+      for (const c of this.chunks) {
+        if (!c.anchored && c.settled) continue;
+        c.angVel.x += (this.rng() - 0.5) * 0.8;
+        c.angVel.z += (this.rng() - 0.5) * 0.8;
+      }
     }
     this.shakeAmt = Math.max(this.shakeAmt, 0.07);
     this.addPulse(0.17);
     this.lattice.pulse(0.6);
     this.sound.shake();
     this.emitState();
+  }
+
+  // ───────────────────────────── free arbitrary-plane slicing ─────────────────────────────
+
+  private convertCurrentFruitToChunk(): SliceChunk {
+    this.scene.updateMatrixWorld(true);
+    const parts: SliceSourcePart[] = [];
+    const baseMat = new THREE.Matrix4().copy(this.baseMesh.matrixWorld);
+    parts.push({ geometry: this.baseMesh.geometry, matrix: baseMat, slotMap: [0, 1, 2, 0, 1] });
+    for (const p of this.petals) {
+      parts.push({ geometry: p.mesh.geometry, matrix: new THREE.Matrix4().copy(p.mesh.matrixWorld), slotMap: [0, 1, 2, 1, 3, 3] });
+      parts.push({ geometry: p.septa.geometry, matrix: new THREE.Matrix4().copy(p.septa.matrixWorld), slotMap: [4] });
+    }
+    const includeCap = this.capMode === 'closed';
+    if (includeCap) {
+      parts.push({ geometry: this.capMesh.geometry, matrix: new THREE.Matrix4().copy(this.capMesh.matrixWorld), slotMap: [0, 6, 0, 0] });
+      parts.push({ geometry: this.crownMesh.geometry, matrix: new THREE.Matrix4().copy(this.crownMesh.matrixWorld), slotMap: [5] });
+    }
+
+    const unified = mergePartsToUnified(parts);
+    const chunk = this.createChunkFromGeometry(unified, new THREE.Vector3(0, 0, 0), new THREE.Quaternion(), true, 0);
+
+    // Hide standard scripted fruit pieces
+    this.baseMesh.visible = false;
+    for (const p of this.petals) {
+      p.pivot.visible = false;
+      p.mesh.visible = false;
+      p.septa.visible = false;
+    }
+    if (includeCap) {
+      this.capGroup.visible = false;
+      this.capIncludedInChunks = true;
+    }
+    this.releaseQueue.length = 0;
+
+    // Bind all AR_IN arils to this unified initial chunk using their exact world positions
+    const bob = this.fruitGroup.position.y - FRUIT_Y;
+    for (let i = 0; i < this.arilCount; i++) {
+      if (this.arilState[i] !== AR_IN) continue;
+      this.arilChunk[i] = chunk.id;
+      this.arilChunkLocalPos[i].set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y + bob, this.arilBase[i].z);
+      this.arilChunkLocalQuat[i].copy(this.arilBaseQuat[i]);
+    }
+    this.chunks.push(chunk);
+    this.customSliced = true;
+    return chunk;
+  }
+
+  private createChunkFromGeometry(
+    geo: THREE.BufferGeometry,
+    pos: THREE.Vector3,
+    quat: THREE.Quaternion,
+    anchored: boolean,
+    bobPhase: number,
+  ): SliceChunk {
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    const box = geo.boundingBox ?? new THREE.Box3(new THREE.Vector3(-0.3, -0.3, -0.3), new THREE.Vector3(0.3, 0.3, 0.3));
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    // Keep geometry centered around its local origin so rotation/tumbling feels physically natural
+    geo.translate(-center.x, -center.y, -center.z);
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+
+    const mesh = new THREE.Mesh(geo, this.sliceMats);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.position.copy(pos).add(center.clone().applyQuaternion(quat));
+    mesh.quaternion.copy(quat);
+    this.scene.add(mesh);
+
+    const size = new THREE.Vector3();
+    geo.boundingBox!.getSize(size);
+    const triCount = Math.floor((geo.getAttribute('position').count || 0) / 3);
+    return {
+      id: this.chunkNextId++,
+      mesh,
+      pos: mesh.position.clone(),
+      vel: new THREE.Vector3(),
+      quat: mesh.quaternion.clone(),
+      angVel: new THREE.Vector3(),
+      settled: anchored,
+      anchored,
+      halfHeight: Math.max(0.08, size.y * 0.42),
+      radius: geo.boundingSphere?.radius ?? 0.5,
+      localCenter: new THREE.Vector3(0, 0, 0),
+      triCount,
+      bobPhase,
+    };
+  }
+
+  private executeFreeCut(planePoint: THREE.Vector3, planeNormal: THREE.Vector3, swipeSpeed: number): boolean {
+    if (this.exploding || this.stage === 'exploded' || this.disintegrating || this.slicing || this.busy) return false;
+    if (this.chunks.length >= MAX_SLICE_CHUNKS) {
+      this.shakeAmt = Math.max(this.shakeAmt, 0.045);
+      this.addPulse(0.06);
+      this.emitState();
+      return false;
+    }
+
+    const wasWhole = !this.customSliced;
+    if (wasWhole) {
+      this.convertCurrentFruitToChunk();
+    }
+
+    _cutPlane.setFromNormalAndCoplanarPoint(planeNormal.clone().normalize(), planePoint);
+
+    const newChunks: SliceChunk[] = [];
+    const surviving: SliceChunk[] = [];
+    let didCut = false;
+    let remainingBudget = MAX_SLICE_CHUNKS - this.chunks.length;
+    const rng = this.rng;
+
+    // Remember aril world positions before replacing chunks so partitioning is exact
+    const arilWorld = new Map<number, { pos: THREE.Vector3; quat: THREE.Quaternion; chunkId: number }>();
+    for (let i = 0; i < this.arilCount; i++) {
+      if (this.arilState[i] !== AR_IN || this.arilChunk[i] < 0) continue;
+      const cid = this.arilChunk[i];
+      const ch = this.chunks.find((c) => c.id === cid);
+      if (!ch) continue;
+      const wp = this.arilChunkLocalPos[i].clone().applyQuaternion(ch.quat).add(ch.pos);
+      const wq = ch.quat.clone().multiply(this.arilChunkLocalQuat[i]);
+      arilWorld.set(i, { pos: wp, quat: wq, chunkId: cid });
+    }
+
+    const splitCountByChunk = new Map<number, { posChunk: SliceChunk; negChunk: SliceChunk }>();
+
+    for (const chunk of this.chunks) {
+      if (remainingBudget <= 0) {
+        surviving.push(chunk);
+        continue;
+      }
+
+      // Transform world cut plane into this chunk's local coordinate frame
+      _m4.compose(chunk.pos, chunk.quat, _s.set(1, 1, 1));
+      _m4Inv.copy(_m4).invert();
+      _localPlane.copy(_cutPlane).applyMatrix4(_m4Inv);
+
+      const sphereDist = _localPlane.distanceToPoint(new THREE.Vector3(0, 0, 0));
+      if (Math.abs(sphereDist) > chunk.radius * 0.96) {
+        surviving.push(chunk);
+        continue;
+      }
+
+      const bundle = sliceUnifiedGeometry(chunk.mesh.geometry, _localPlane);
+      if (!bundle.posGeo || !bundle.negGeo || bundle.posTriCount < 12 || bundle.negTriCount < 12) {
+        bundle.posGeo?.dispose();
+        bundle.negGeo?.dispose();
+        surviving.push(chunk);
+        continue;
+      }
+
+      didCut = true;
+      remainingBudget -= 1; // 1 chunk replaced by 2 -> net +1 chunk
+
+      // Keep the larger / lower chunk anchored on the first cut (cinematic hero view!)
+      const posIsAnchored = wasWhole ? bundle.posTriCount >= bundle.negTriCount : chunk.anchored && bundle.posTriCount >= bundle.negTriCount;
+      const negIsAnchored = wasWhole ? !posIsAnchored : chunk.anchored && !posIsAnchored;
+
+      const posChunk = this.createChunkFromGeometry(bundle.posGeo, chunk.pos, chunk.quat, posIsAnchored, this.time);
+      const negChunk = this.createChunkFromGeometry(bundle.negGeo, chunk.pos, chunk.quat, negIsAnchored, this.time + 1.4);
+
+      const push = 0.08 + swipeSpeed * 0.06;
+      const n = _cutPlane.normal;
+      posChunk.pos.addScaledVector(n, push);
+      negChunk.pos.addScaledVector(n, -push * (negIsAnchored ? 0.25 : 0.9));
+      posChunk.mesh.position.copy(posChunk.pos);
+      negChunk.mesh.position.copy(negChunk.pos);
+
+      if (!posIsAnchored) {
+        posChunk.settled = false;
+        posChunk.vel.set(
+          n.x * (0.95 + rng() * 0.55) + (rng() - 0.5) * 0.35,
+          Math.max(0.65, n.y * 1.15) + 0.55 + rng() * 0.3,
+          n.z * (0.95 + rng() * 0.55) + (rng() - 0.5) * 0.35,
+        );
+        posChunk.angVel.set((rng() - 0.5) * 2.6, (rng() - 0.5) * 1.6, (rng() - 0.5) * 2.6);
+      } else {
+        posChunk.settled = true;
+        posChunk.vel.set(0, 0, 0);
+        // Gentle appreciative tilt back to reveal the gleaming ruby interior toward the camera
+        _q2.setFromAxisAngle(_v2.set(1, 0, 0).applyQuaternion(this.camera.quaternion), 0.14);
+        posChunk.quat.premultiply(_q2);
+        posChunk.mesh.quaternion.copy(posChunk.quat);
+      }
+
+      if (!negIsAnchored) {
+        negChunk.settled = false;
+        negChunk.vel.set(
+          -n.x * (0.9 + rng() * 0.5) + (rng() - 0.5) * 0.35,
+          Math.max(0.45, -n.y * 0.95) + 0.45 + rng() * 0.3,
+          -n.z * (0.9 + rng() * 0.5) + (rng() - 0.5) * 0.35,
+        );
+        negChunk.angVel.set((rng() - 0.5) * 2.4, (rng() - 0.5) * 1.5, (rng() - 0.5) * 2.4);
+      } else {
+        negChunk.settled = true;
+        negChunk.vel.set(0, 0, 0);
+        _q2.setFromAxisAngle(_v2.set(1, 0, 0).applyQuaternion(this.camera.quaternion), 0.14);
+        negChunk.quat.premultiply(_q2);
+        negChunk.mesh.quaternion.copy(negChunk.quat);
+      }
+
+      // Compute original chunk's world-to-new-local offset cleanly
+      // Recall: createChunkFromGeometry subtracted center from vertex coords AND shifted mesh.pos by +center!
+      // So any world point wp belongs in the exact same spot inside posChunk/negChunk's local frame via inverse of new chunk transform.
+      splitCountByChunk.set(chunk.id, { posChunk, negChunk });
+      newChunks.push(posChunk, negChunk);
+
+      // Cleanly dispose the superseded geometry
+      chunk.mesh.removeFromParent();
+      chunk.mesh.geometry.dispose();
+    }
+
+    if (!didCut) {
+      if (wasWhole) {
+        // Restore normal un-cut fruit cleanly if the swipe missed the geometry
+        this.clearChunks();
+        this.baseMesh.visible = true;
+        for (const p of this.petals) {
+          p.pivot.visible = true;
+          p.mesh.visible = true;
+          p.septa.visible = true;
+        }
+        this.capGroup.visible = true;
+        this.arilChunk.fill(-1);
+      }
+      return false;
+    }
+
+    this.chunks = [...surviving, ...newChunks];
+
+    // Partition arils by signed distance from cut plane
+    const sliceBand = 0.08;
+    const _invPosQ = new THREE.Quaternion();
+    const _invNegQ = new THREE.Quaternion();
+    let poppedCount = 0;
+
+    for (const [i, entry] of arilWorld.entries()) {
+      const split = splitCountByChunk.get(entry.chunkId);
+      if (!split) continue;
+      const d = _cutPlane.distanceToPoint(entry.pos);
+      if (Math.abs(d) < sliceBand) {
+        // Pop seeds along the fresh cut seam straight into free fall with juicy spin!
+        this.arilChunk[i] = -1;
+        this.arilState[i] = AR_FALL;
+        this.arilPos[i].copy(entry.pos);
+        this.arilDynQuat[i].copy(entry.quat);
+        const side = d >= 0 ? 1 : -1;
+        this.arilVel[i].set(
+          _cutPlane.normal.x * side * (0.45 + rng() * 0.9) + (rng() - 0.5) * 1.1,
+          0.4 + rng() * 1.1,
+          _cutPlane.normal.z * side * (0.45 + rng() * 0.9) + (rng() - 0.5) * 1.1,
+        );
+        this.arilAngVel[i].set((rng() - 0.5) * 9, (rng() - 0.5) * 9, (rng() - 0.5) * 9);
+        this.arilIntact[i] = rng() < 0.25 ? 1 : 0;
+        this.arilBounce[i] = rng() < 0.4 ? 1 : 0;
+        this.arilRestT[i] = 0;
+        this.arilCrushT[i] = 0;
+        poppedCount++;
+      } else if (d > 0) {
+        const ch = split.posChunk;
+        _invPosQ.copy(ch.quat).invert();
+        this.arilChunk[i] = ch.id;
+        this.arilChunkLocalPos[i].copy(entry.pos).sub(ch.pos).applyQuaternion(_invPosQ);
+        this.arilChunkLocalQuat[i].copy(_invPosQ).multiply(entry.quat);
+      } else {
+        const ch = split.negChunk;
+        _invNegQ.copy(ch.quat).invert();
+        this.arilChunk[i] = ch.id;
+        this.arilChunkLocalPos[i].copy(entry.pos).sub(ch.pos).applyQuaternion(_invNegQ);
+        this.arilChunkLocalQuat[i].copy(_invNegQ).multiply(entry.quat);
+      }
+    }
+
+    // Visual & audio celebration!
+    this.cutsMade++;
+    if (this.stage === 'whole') this.stage = 'sliced';
+    this.addPulse(0.22 + swipeSpeed * 0.14);
+    this.shakeAmt = Math.max(this.shakeAmt, 0.085);
+    this.lattice.pulse(0.92);
+    this.sound.cutComplete();
+    if (poppedCount > 0) this.sound.drop(0.9);
+
+    for (let j = 0; j < 26; j++) {
+      this.droplets.spawn(
+        planePoint.x + (rng() - 0.5) * 1.1,
+        planePoint.y + (rng() - 0.5) * 0.7,
+        planePoint.z + (rng() - 0.5) * 0.9,
+        (rng() - 0.5) * 2.2 + _cutPlane.normal.x * (rng() - 0.5) * 1.4,
+        0.4 + rng() * 1.9,
+        (rng() - 0.5) * 2.2 + _cutPlane.normal.z * (rng() - 0.5) * 1.4,
+        3.8 + rng() * 5.2,
+        0.4 + rng() * 0.45,
+        this.dropletColors[Math.floor(rng() * this.dropletColors.length)],
+      );
+    }
+    this.floor.addSplat(planePoint.x + (rng() - 0.5) * 0.4, planePoint.z + 0.25, 0.14 + rng() * 0.08, 349, Math.floor(rng() * 1e9));
+    this.floor.addSplat(planePoint.x - 0.35 + (rng() - 0.5) * 0.3, planePoint.z - 0.15, 0.11 + rng() * 0.06, 352, Math.floor(rng() * 1e9));
+
+    this.emitState();
+    return true;
+  }
+
+  private updateChunks(dt: number) {
+    if (!this.customSliced || this.chunks.length === 0) return;
+    const bobAmp = this.reducedMotion ? 0.35 : 1;
+    for (const c of this.chunks) {
+      if (c.anchored) {
+        const dy = Math.sin(this.time * 0.9 + c.bobPhase) * 0.025 * bobAmp;
+        c.mesh.position.set(c.pos.x, c.pos.y + dy, c.pos.z);
+        c.mesh.quaternion.copy(c.quat);
+        continue;
+      }
+      if (c.settled) {
+        c.mesh.position.copy(c.pos);
+        c.mesh.quaternion.copy(c.quat);
+        continue;
+      }
+      c.vel.y -= 7.4 * dt;
+      c.pos.addScaledVector(c.vel, dt);
+      const angLen = c.angVel.length();
+      if (angLen > 0.001) {
+        _q2.setFromAxisAngle(_v2.copy(c.angVel).multiplyScalar(1 / angLen), angLen * dt);
+        c.quat.premultiply(_q2);
+      }
+      const floorY = FLOOR_Y + c.halfHeight;
+      if (c.pos.y < floorY && c.vel.y < 0) {
+        c.pos.y = floorY;
+        if (Math.abs(c.vel.y) > 0.9) {
+          c.vel.y *= -0.28;
+          c.vel.x *= 0.56;
+          c.vel.z *= 0.56;
+          c.angVel.multiplyScalar(0.5);
+          this.sound.drop(0.45);
+          this.floor.addSplat(c.pos.x, c.pos.z, 0.13 + this.rng() * 0.08, 349, Math.floor(this.rng() * 1e9));
+        } else {
+          c.vel.set(0, 0, 0);
+          c.angVel.set(0, 0, 0);
+          c.settled = true;
+        }
+      }
+      c.mesh.position.copy(c.pos);
+      c.mesh.quaternion.copy(c.quat);
+    }
   }
 
   private releaseArils(count: number, staggerMax: number, boost: boolean) {
@@ -1234,13 +2040,26 @@ export class PomegranateExperience {
       }
       const i = job.i;
       if (this.arilState[i] !== AR_IN) continue;
+      const cid = this.arilChunk[i];
+      if (cid >= 0) {
+        const chunk = this.chunks.find((c) => c.id === cid);
+        if (chunk) {
+          this.arilPos[i].copy(this.arilChunkLocalPos[i]).applyQuaternion(chunk.quat).add(chunk.mesh.position);
+          this.arilDynQuat[i].copy(chunk.quat).multiply(this.arilChunkLocalQuat[i]);
+        } else {
+          this.arilPos[i].set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y + bob, this.arilBase[i].z);
+          this.arilDynQuat[i].copy(this.arilBaseQuat[i]);
+        }
+        this.arilChunk[i] = -1;
+      } else {
+        this.arilPos[i].set(
+          this.arilBase[i].x + (this.rng() - 0.5) * 0.03,
+          this.arilBase[i].y + FRUIT_Y + bob,
+          this.arilBase[i].z + (this.rng() - 0.5) * 0.03,
+        );
+        this.arilDynQuat[i].copy(this.arilBaseQuat[i]);
+      }
       this.arilState[i] = AR_FALL;
-      this.arilPos[i].set(
-        this.arilBase[i].x + (this.rng() - 0.5) * 0.03,
-        this.arilBase[i].y + FRUIT_Y + bob,
-        this.arilBase[i].z + (this.rng() - 0.5) * 0.03,
-      );
-      this.arilDynQuat[i].copy(this.arilBaseQuat[i]);
       this.arilVel[i].set(job.vx, job.vy, job.vz);
       this.arilAngVel[i].set((this.rng() - 0.5) * 6, (this.rng() - 0.5) * 6, (this.rng() - 0.5) * 6);
       const intact = this.rng() < 0.06;
@@ -1264,14 +2083,50 @@ export class PomegranateExperience {
         vel.x *= drag;
         vel.z *= drag;
         vel.y *= 1 - 0.04 * dt;
-        // gentle deflection around the lower rind bowl instead of passing straight through it
-        const relY = pos.y - (FRUIT_Y + this.fruitGroup.position.y - FRUIT_Y);
-        if (relY > FRUIT_Y - 0.97 && relY < FRUIT_Y - 0.53) {
-          const r = Math.hypot(pos.x, pos.z);
-          if (r < 0.82) {
-            const inv = 1 / Math.max(r, 0.045);
-            vel.x += pos.x * inv * 7.5 * dt;
-            vel.z += pos.z * inv * 7.5 * dt;
+        // Profile-aware deflection around the lower bowl, closed petals, and resting free-cut chunks
+        if (!this.customSliced) {
+          const fruitLocalY = pos.y - this.fruitGroup.position.y;
+          if (fruitLocalY > -0.975 && fruitLocalY < -0.53) {
+            // Stationary curved lower bowl silhouette
+            const bowlR = Math.max(0.18, bodyRadius(fruitLocalY) - shellOffsetAt(fruitLocalY) * 0.5);
+            const r = Math.hypot(pos.x, pos.z);
+            if (r < bowlR + sc.x) {
+              const inv = 1 / Math.max(r, 0.045);
+              vel.x += pos.x * inv * 6.8 * dt;
+              vel.z += pos.z * inv * 6.8 * dt;
+            }
+          } else if (fruitLocalY >= -0.53 && fruitLocalY <= CUT_Y) {
+            // Deflect only against petal sectors that remain mostly closed; opened petals pour cleanly
+            const ang = Math.atan2(pos.z, pos.x);
+            let k = Math.round((ang - Math.PI / 6) / SECTOR_SPAN) % 6;
+            if (k < 0) k += 6;
+            const petal = this.petals[k];
+            if (petal && petal.angle < 0.28) {
+              const wallR = Math.max(0.25, bodyRadius(fruitLocalY) - shellOffsetAt(fruitLocalY) * 0.45);
+              const r = Math.hypot(pos.x, pos.z);
+              if (Math.abs(r - wallR) < sc.x + 0.06) {
+                const inv = 1 / Math.max(r, 0.045);
+                const push = r < wallR ? -1 : 1;
+                vel.x += pos.x * inv * push * 5.2 * dt;
+                vel.z += pos.z * inv * push * 5.2 * dt;
+              }
+            }
+          }
+        } else {
+          // Gentle push outside resting/floating free-cut chunks so seeds bounce cleanly beside halves
+          for (const ch of this.chunks) {
+            const dx = pos.x - ch.mesh.position.x;
+            const dy = pos.y - ch.mesh.position.y;
+            const dz = pos.z - ch.mesh.position.z;
+            if (Math.abs(dy) < ch.halfHeight * 0.72) {
+              const d = Math.hypot(dx, dz);
+              const avoid = ch.radius * 0.48 + sc.x;
+              if (d < avoid && d > 0.01) {
+                const inv = 1 / d;
+                vel.x += dx * inv * 4.5 * dt;
+                vel.z += dz * inv * 4.5 * dt;
+              }
+            }
           }
         }
         pos.addScaledVector(vel, dt);
@@ -1411,18 +2266,37 @@ export class PomegranateExperience {
     for (let i = 0; i < this.arilCount; i++) {
       const st = this.arilState[i];
       const sc = this.arilScale[i];
-      if (st === AR_IN) {
-        _p.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y + bob, this.arilBase[i].z);
-        _q.copy(this.arilBaseQuat[i]);
-        _s.copy(sc);
+      const boost = this.seedPicker ? this.seedPicker.getScaleBoost(i) : 1.0;
+      if (st === AR_GRABBED) {
+        _p.copy(this.seedPicker.heldPos);
+        _q.copy(this.seedPicker.heldTiltQuat);
+        _s.copy(sc).multiplyScalar(boost);
+      } else if (st === AR_IN) {
+        const cid = this.arilChunk[i];
+        if (cid >= 0) {
+          const ch = this.chunks.find((c) => c.id === cid);
+          if (ch) {
+            _p.copy(this.arilChunkLocalPos[i]).applyQuaternion(ch.quat).add(ch.mesh.position);
+            _q.copy(ch.quat).multiply(this.arilChunkLocalQuat[i]);
+            _s.copy(sc).multiplyScalar(boost);
+          } else {
+            _p.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y + bob, this.arilBase[i].z);
+            _q.copy(this.arilBaseQuat[i]);
+            _s.copy(sc).multiplyScalar(boost);
+          }
+        } else {
+          _p.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y + bob, this.arilBase[i].z);
+          _q.copy(this.arilBaseQuat[i]);
+          _s.copy(sc).multiplyScalar(boost);
+        }
       } else if (st === AR_FALL || st === AR_EXPLODE || st === AR_CAM) {
         _p.copy(this.arilPos[i]);
         _q.copy(this.arilDynQuat[i]);
-        _s.copy(sc);
+        _s.copy(sc).multiplyScalar(boost);
       } else if (st === AR_REST) {
         _p.copy(this.arilPos[i]);
         _q.copy(this.arilDynQuat[i]);
-        _s.set(sc.x * 1.04, sc.y * 0.84, sc.z * 1.04);
+        _s.set(sc.x * 1.04 * boost, sc.y * 0.84 * boost, sc.z * 1.04 * boost);
       } else if (st === AR_CRUSH) {
         const t = clamp(this.arilCrushT[i] / 0.25, 0, 1);
         const e = easeOutCubic(t);
@@ -1463,6 +2337,30 @@ export class PomegranateExperience {
     }
 
     const rng = this.rng;
+    if (this.customSliced) {
+      for (const c of this.chunks) {
+        if (c.settled) continue;
+        c.vel.y -= 7.8 * dt;
+        c.pos.addScaledVector(c.vel, dt);
+        this.rotateSimQuat(c.quat, c.angVel.lengthSq() > 1e-4 ? _v.copy(c.angVel).normalize() : _v.set(1, 0, 0), c.angVel.length(), dt);
+        const floorC = FLOOR_Y + c.halfHeight;
+        if (c.pos.y < floorC && c.vel.y < 0) {
+          c.pos.y = floorC;
+          if (Math.abs(c.vel.y) > 1.0) {
+            c.vel.y *= -0.3;
+            c.vel.x *= 0.56;
+            c.vel.z *= 0.56;
+            c.angVel.multiplyScalar(0.5);
+          } else {
+            c.settled = true;
+            c.vel.set(0, 0, 0);
+            c.angVel.set(0, 0, 0);
+          }
+        }
+        c.mesh.position.copy(c.pos);
+        c.mesh.quaternion.copy(c.quat);
+      }
+    }
     const floorPetal = FLOOR_LOCAL + 0.36;
     for (let k = 0; k < 6; k++) {
       if (this.petalSimSettled[k]) continue;
@@ -1571,38 +2469,65 @@ export class PomegranateExperience {
     _camDir.copy(this.camera.position).sub(center).normalize();
     const rng = this.rng;
 
+    // free-cut chunks fly outward and tumble across the slate floor
+    if (this.customSliced) {
+      for (const c of this.chunks) {
+        c.anchored = false;
+        c.settled = false;
+        const dirX = c.pos.x;
+        const dirZ = c.pos.z;
+        const dLen = Math.hypot(dirX, dirZ) || 1;
+        const speed = 2.6 + rng() * 2.8;
+        c.vel.set(
+          (dirX / dLen) * speed + (rng() - 0.5) * 1.6 + _camDir.x * (1.1 + rng() * 1.8),
+          2.2 + rng() * 2.4 + _camDir.y * 0.8,
+          (dirZ / dLen) * speed + (rng() - 0.5) * 1.6 + _camDir.z * (1.1 + rng() * 1.8),
+        );
+        c.angVel.set((rng() - 0.5) * 7, (rng() - 0.5) * 7, (rng() - 0.5) * 7);
+        c.mesh.castShadow = false;
+      }
+    }
+
     // petals fly off as spinning, curved shells
     for (let k = 0; k < 6; k++) {
       const p = this.petals[k];
-      const pos = this.petalSimPos[k].copy(p.pivot.position);
-      const vel = this.petalSimVel[k];
-      const outX = Math.cos(p.centerAngle), outZ = Math.sin(p.centerAngle);
-      const speed = 2.5 + rng() * 2.8;
-      vel.set(
-        outX * speed + (rng() - 0.5) * 1.4 + _camDir.x * (1.2 + rng() * 1.9),
-        2.0 + rng() * 2.4 + _camDir.y * 0.9,
-        outZ * speed + (rng() - 0.5) * 1.4 + _camDir.z * (1.2 + rng() * 1.9),
-      );
-      this.petalSimQuat[k].copy(p.pivot.quaternion);
-      this.petalSimAxis[k].set(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize();
-      this.petalSimSpin[k] = (3.2 + rng() * 6.5) * (rng() > 0.5 ? 1 : -1);
-      this.petalSimSettled[k] = false;
-      p.pivot.position.copy(pos);
+      if (!this.customSliced) {
+        const pos = this.petalSimPos[k].copy(p.pivot.position);
+        const vel = this.petalSimVel[k];
+        const outX = Math.cos(p.centerAngle), outZ = Math.sin(p.centerAngle);
+        const speed = 2.5 + rng() * 2.8;
+        vel.set(
+          outX * speed + (rng() - 0.5) * 1.4 + _camDir.x * (1.2 + rng() * 1.9),
+          2.0 + rng() * 2.4 + _camDir.y * 0.9,
+          outZ * speed + (rng() - 0.5) * 1.4 + _camDir.z * (1.2 + rng() * 1.9),
+        );
+        this.petalSimQuat[k].copy(p.pivot.quaternion);
+        this.petalSimAxis[k].set(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize();
+        this.petalSimSpin[k] = (3.2 + rng() * 6.5) * (rng() > 0.5 ? 1 : -1);
+        this.petalSimSettled[k] = false;
+        p.pivot.position.copy(pos);
+      } else {
+        this.petalSimSettled[k] = true;
+      }
       p.mesh.castShadow = false;
       p.septa.castShadow = false;
     }
 
     // cap / crown tumbles away
-    this.capSimPos.copy(this.capGroup.position);
-    this.capSimQuat.copy(this.capGroup.quaternion);
-    this.capSimVel.set(
-      _camDir.x * (1.5 + rng() * 1.5) + (rng() - 0.5) * 2.6,
-      2.5 + rng() * 1.9,
-      _camDir.z * (1.5 + rng() * 1.5) + (rng() - 0.5) * 1.6,
-    );
-    this.capSimAxis.set(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize();
-    this.capSimSpin = (4 + rng() * 5) * (rng() > 0.5 ? 1 : -1);
-    this.capSimSettled = false;
+    if (!this.capIncludedInChunks) {
+      this.capSimPos.copy(this.capGroup.position);
+      this.capSimQuat.copy(this.capGroup.quaternion);
+      this.capSimVel.set(
+        _camDir.x * (1.5 + rng() * 1.5) + (rng() - 0.5) * 2.6,
+        2.5 + rng() * 1.9,
+        _camDir.z * (1.5 + rng() * 1.5) + (rng() - 0.5) * 1.6,
+      );
+      this.capSimAxis.set(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize();
+      this.capSimSpin = (4 + rng() * 5) * (rng() > 0.5 ? 1 : -1);
+      this.capSimSettled = false;
+    } else {
+      this.capSimSettled = true;
+    }
     this.capMesh.castShadow = false;
     this.crownMesh.castShadow = false;
     this.baseMesh.visible = false;
@@ -1619,10 +2544,18 @@ export class PomegranateExperience {
       const st = this.arilState[i];
       const pos = this.arilPos[i];
       if (st === AR_IN) {
-        pos.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y, this.arilBase[i].z);
+        const cid = this.arilChunk[i];
+        if (cid >= 0) {
+          const ch = this.chunks.find((c) => c.id === cid);
+          if (ch) pos.copy(this.arilChunkLocalPos[i]).applyQuaternion(ch.quat).add(ch.mesh.position);
+          else pos.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y, this.arilBase[i].z);
+        } else {
+          pos.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y, this.arilBase[i].z);
+        }
       } else if (st === AR_HIDDEN) {
         pos.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y, this.arilBase[i].z);
       }
+      this.arilChunk[i] = -1;
       this.arilDynQuat[i].copy(this.arilBaseQuat[i]);
       this.arilRestT[i] = 0;
       this.arilCrushT[i] = 0;
@@ -1653,7 +2586,6 @@ export class PomegranateExperience {
         this.arilIntact[i] = rng() < 0.07 ? 1 : 0;
         this.arilBounce[i] = rng() < 0.28 ? 1 : 0;
       }
-      this.arilState[i] = this.arilState[i] === AR_CAM ? AR_CAM : AR_EXPLODE;
     }
 
     // rind shards
@@ -1684,8 +2616,64 @@ export class PomegranateExperience {
     this.lattice.scatterBurst(1.25);
     this.lattice.pulse(1.5);
     this.sound.explode();
-    this.opts.onExplodeBurst();
+    this.pendingSnapshot = true;
     this.emitState();
+  }
+
+  private captureHalftoneSnapshot(): string | null {
+    try {
+      const src = this.renderer.domElement;
+      const cw = 320;
+      const ch = 200;
+      const off = document.createElement('canvas');
+      off.width = cw;
+      off.height = ch;
+      const ctx = off.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#181112';
+      ctx.fillRect(0, 0, cw, ch);
+      // Center-crop draw from WebGL buffer right after post.render()
+      const sr = src.width / Math.max(1, src.height);
+      const dr = cw / ch;
+      let sx = 0, sy = 0, sw = src.width, sh = src.height;
+      if (sr > dr) {
+        sw = src.height * dr;
+        sx = (src.width - sw) * 0.5;
+      } else {
+        sh = src.width / dr;
+        sy = (src.height - sh) * 0.5;
+      }
+      ctx.drawImage(src, sx, sy, sw, sh, 0, 0, cw, ch);
+      // Convert to dramatic vintage newsprint flash-photo halftone monochrome
+      const img = ctx.getImageData(0, 0, cw, ch);
+      const d = img.data;
+      ctx.fillStyle = '#efe3c6';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.fillStyle = '#1e1615';
+      const step = 4;
+      for (let y = 0; y < ch; y += step) {
+        for (let x = 0; x < cw; x += step) {
+          const idx = (y * cw + x) * 4;
+          const lum = (0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2]) / 255;
+          // Lift studio darks and boost specular aril highlights for authentic press readability
+          const lifted = clamp(Math.pow(lum, 0.52) * 1.18, 0, 1);
+          // Subtle soft flash vignette so the center fruit blast reads clearly on newsprint
+          const nx = (x / cw - 0.5) * 1.6;
+          const ny = (y / ch - 0.48) * 1.6;
+          const vig = clamp(1 - (nx * nx + ny * ny) * 0.25, 0.55, 1);
+          const ink = clamp(1 - lifted * vig, 0.08, 0.88);
+          const rad = ink * step * 0.47;
+          if (rad > 0.35) {
+            ctx.beginPath();
+            ctx.arc(x + step * 0.5, y + step * 0.5, rad, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+      return off.toDataURL('image/jpeg', 0.86);
+    } catch {
+      return null;
+    }
   }
 
   // ───────────────────────────── disintegration ─────────────────────────────
@@ -1759,8 +2747,59 @@ export class PomegranateExperience {
     const activeArils: number[] = [];
     for (let i = 0; i < this.arilCount; i++) {
       const st = this.arilState[i];
-      if (st === AR_IN || st === AR_FALL || st === AR_REST) activeArils.push(i);
+      if (st === AR_IN || st === AR_FALL || st === AR_REST || st === AR_GRABBED) activeArils.push(i);
     }
+
+    if (this.customSliced && this.chunks.length > 0) {
+      const arilShare = activeArils.length > 0 ? 0.4 * clamp(activeArils.length / Math.max(1, this.arilCount * 0.55), 0.16, 1) : 0;
+      const nAril = Math.floor(n * arilShare);
+      const nShell = n - nAril;
+      const totalTris = this.chunks.reduce((acc, ch) => acc + Math.max(1, ch.triCount), 0);
+
+      for (const ch of this.chunks) {
+        const share = Math.max(1, Math.floor((nShell * Math.max(1, ch.triCount)) / totalTris));
+        const g = ch.mesh.geometry;
+        const m = ch.mesh.matrixWorld;
+        const groups = g.groups;
+        for (let c = 0; c < share && idx < n - nAril; c++) {
+          const grp = groups.length > 0 ? groups[Math.floor(rng() * groups.length)] : null;
+          const matIdx = grp ? grp.materialIndex ?? 0 : 0;
+          this.sampleGeometry(m, g, matIdx, rng, _sample);
+          if (matIdx === 1 || matIdx === 2 || matIdx === 4 || matIdx === 6) put(2, pick(this.pithPalette, 0.12));
+          else if (matIdx === 5) put(3, pick(this.crownPalette));
+          else put(0, pick(this.rindPalette));
+        }
+      }
+      for (let c = 0; c < nAril && activeArils.length > 0; c++) {
+        const i = activeArils[Math.floor(rng() * activeArils.length)];
+        const st = this.arilState[i];
+        if (st === AR_IN && this.arilChunk[i] >= 0) {
+          const ch = this.chunks.find((cc) => cc.id === this.arilChunk[i]);
+          if (ch) _sample.copy(this.arilChunkLocalPos[i]).applyQuaternion(ch.quat).add(ch.mesh.position);
+          else _sample.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y, this.arilBase[i].z);
+        } else if (st === AR_IN) {
+          _sample.set(this.arilBase[i].x, this.arilBase[i].y + FRUIT_Y, this.arilBase[i].z);
+        } else {
+          _sample.copy(this.arilPos[i]);
+        }
+        _sample.x += (rng() - 0.5) * 0.08;
+        _sample.y += (rng() - 0.5) * 0.08;
+        _sample.z += (rng() - 0.5) * 0.08;
+        put(1, pick(this.arilPalette, 0.22));
+      }
+      while (idx < n) {
+        const ch = this.chunks[0];
+        this.sampleGeometry(ch.mesh.matrixWorld, ch.mesh.geometry, -1, rng, _sample);
+        put(0, pick(this.rindPalette));
+      }
+      if (!isFinite(yMin) || !isFinite(yMax)) {
+        yMin = -1.1;
+        yMax = 2.0;
+      }
+      this.nebula.setData(base, colors, kinds, idx, yMin - 0.02, yMax + 0.02);
+      return;
+    }
+
     const arilShare = activeArils.length > 0 ? 0.42 * clamp(activeArils.length / Math.max(1, this.arilCount * 0.55), 0.16, 1) : 0;
     const nAril = Math.floor(n * arilShare);
     const nCrown = Math.floor(n * 0.052);
@@ -1876,6 +2915,9 @@ export class PomegranateExperience {
     }
     const solidHidden = this.erode >= 0.992;
     this.fruitGroup.visible = !solidHidden;
+    if (this.customSliced) {
+      for (const c of this.chunks) c.mesh.visible = !solidHidden;
+    }
     const arilHidden = solidHidden || (this.exploding && !this.explodeBurst);
     this.arilOuter.visible = !arilHidden;
     this.arilInner.visible = !arilHidden;
@@ -1889,6 +2931,7 @@ export class PomegranateExperience {
     }
     this.capMesh.castShadow = on;
     this.crownMesh.castShadow = on;
+    for (const c of this.chunks) c.mesh.castShadow = on;
   }
 
   // ───────────────────────────── per-frame update ─────────────────────────────
@@ -1906,11 +2949,13 @@ export class PomegranateExperience {
         this.simulateArils(dt);
         this.updateArilMatrices(0);
       }
+      this.seedPicker.update(dt, this.getSeedPickerCallbacks());
     } else if (frozen) {
       this.fruitGroup.position.set(0, FRUIT_Y, 0);
       this.fruitGroup.rotation.set(0, 0, 0);
       this.fruitGroup.scale.set(1, 1, 1);
       this.updateArilMatrices(0);
+      this.seedPicker.update(dt, this.getSeedPickerCallbacks());
     } else {
       const bobAmp = this.reducedMotion ? 0.45 : 1;
       const bob = (Math.sin(this.time * 0.95) * 0.036 + Math.sin(this.time * 1.7 + 0.6) * 0.008) * bobAmp;
@@ -1930,12 +2975,18 @@ export class PomegranateExperience {
       }
       this.updatePetalSprings(dt);
       this.updateCapLift(dt);
+      this.updateChunks(dt);
       this.processReleaseQueue();
       this.simulateArils(dt);
+      const grabbedBaseQuat = this.seedPicker.isHolding ? this.arilBaseQuat[this.seedPicker.grabbedIndex] : undefined;
+      this.seedPicker.update(dt, this.getSeedPickerCallbacks(), grabbedBaseQuat);
       this.updateArilMatrices(bob);
     }
 
     this.updateKnife(dt);
+    if (this.mode === 'knife' && !this.knifeActive && !explodingNow && !frozen) {
+      this.freeKnife.update(dt, this.camera, this.getFreeKnifeCallbacks(), this.time);
+    }
     this.floor.update();
     this.droplets.update(dt, this.renderer.getPixelRatio(), this.reducedMotion);
     this.updateContact(dt);
@@ -1944,6 +2995,13 @@ export class PomegranateExperience {
     this.lattice.update(dt, this.time, this.theta, this.parallaxX, this.parallaxY);
     this.updatePulseShake(dt);
     this.post.render(dt, Math.max(0, this.pulse));
+
+    // Synchronously capture a halftone newsprint frame right after the detonation render pass
+    if (this.pendingSnapshot) {
+      this.pendingSnapshot = false;
+      const snap = this.captureHalftoneSnapshot();
+      this.opts.onExplodeBurst(snap);
+    }
   }
 
   private updateContact(dt: number) {
@@ -1994,9 +3052,10 @@ export class PomegranateExperience {
     cam.lookAt(lx, ly, lz);
     cam.updateMatrixWorld();
 
-    // pointer in the world, on a plane through the fruit, for nebula repulsion
+    // pointer in the world (inverse-fisheye unwarped!), on a plane through the fruit, for nebula repulsion
     if (this.pointerInCanvas) {
-      _ray.setFromCamera(new THREE.Vector2(this.pointerNdcX, this.pointerNdcY), cam);
+      const unwarped = this.getUnwarpedNdc(this.pointerNdcX, this.pointerNdcY);
+      _ray.setFromCamera(unwarped, cam);
       _ray.ray.at(dist, this.pointerWorld);
     } else {
       this.pointerWorld.set(99, 99, 99);
@@ -2046,15 +3105,31 @@ export class PomegranateExperience {
     this.post.resize(w, h, dpr);
   }
 
+  private countRemainingArils(): number {
+    let n = 0;
+    for (let i = 0; i < this.arilCount; i++) {
+      if (this.arilState[i] === AR_IN) n++;
+    }
+    return n;
+  }
+
   private emitState() {
     this.opts.onState({
       stage: this.stage,
+      mode: this.mode,
       busy: this.busy,
       slicing: this.slicing,
       disintegrating: this.disintegrating,
       reducedMotion: this.reducedMotion,
-      arilsRemaining: 0,
+      arilsRemaining: this.countRemainingArils(),
       arilsTotal: this.arilCount,
+      seedsPicked: this.seedsPicked,
+      cutsMade: this.cutsMade,
+      chunkCount: this.chunks.length,
+      maxChunks: MAX_SLICE_CHUNKS,
+      customSliced: this.customSliced,
+      knifeAngleDeg: this.freeKnife ? this.freeKnife.getAngleDeg() : 0,
+      holdingSeed: this.seedPicker ? this.seedPicker.isHolding : false,
       soundOn: !this.sound.isMuted,
     });
   }
@@ -2071,6 +3146,7 @@ export class PomegranateExperience {
       this.frame++;
       if (!this.readySent) {
         this.readySent = true;
+        this.emitState();
         this.opts.onReady();
       }
     } catch (err) {
@@ -2083,6 +3159,9 @@ export class PomegranateExperience {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     this.unbindEvents();
+    this.clearChunks();
+    this.seedPicker.dispose();
+    this.freeKnife.dispose();
     this.post.dispose();
     this.floor.dispose();
     this.lattice.dispose();

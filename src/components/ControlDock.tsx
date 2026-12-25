@@ -1,8 +1,10 @@
 import type { ReactNode } from 'react';
-import type { UiState } from '../types';
+import type { InteractionMode, UiState } from '../types';
 
 interface ControlDockProps {
   ui: UiState;
+  onMode: (mode: InteractionMode) => void;
+  onRotateKnife: (deltaDeg: number) => void;
   onSlice: () => void;
   onExplode: () => void;
   onDisintegrate: () => void;
@@ -17,6 +19,25 @@ function Icon({ children }: { children: ReactNode }) {
     </svg>
   );
 }
+
+const OrbitIcon = (
+  <Icon>
+    <circle cx="12" cy="12" r="3" />
+    <ellipse cx="12" cy="12" rx="9" ry="4.4" transform="rotate(-22 12 12)" />
+  </Icon>
+);
+const PickIcon = (
+  <Icon>
+    <path d="M12 3.6c2.6 3.5 4.8 6.4 4.8 9.2a4.8 4.8 0 0 1-9.6 0c0-2.8 2.2-5.7 4.8-9.2Z" />
+    <circle cx="12" cy="13.2" r="1.4" fill="currentColor" stroke="none" />
+  </Icon>
+);
+const KnifeModeIcon = (
+  <Icon>
+    <path d="M4.2 18.8 18.6 4.4c1.3 1.3 1 3.7-1.1 5.8L9.6 18.1Z" />
+    <path d="M4.2 18.8 7 16" />
+  </Icon>
+);
 
 const SliceIcon = (
   <Icon>
@@ -70,7 +91,13 @@ const MuteIcon = (
 
 const STEPS = ['Whole', 'Sliced', 'Bloom', 'Empty'];
 
-export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, onSound }: ControlDockProps) {
+const MODES: Array<{ id: InteractionMode; label: string; kbd: string; icon: ReactNode; title: string }> = [
+  { id: 'orbit', label: 'Orbit', kbd: '1', icon: OrbitIcon, title: 'Orbit camera (1 / O)' },
+  { id: 'pick', label: 'Pick', kbd: '2', icon: PickIcon, title: 'Pick & toss single arils (2 / P)' },
+  { id: 'knife', label: 'Knife', kbd: '3', icon: KnifeModeIcon, title: 'Free-motion 3D knife cutting (3 / K)' },
+];
+
+export function ControlDock({ ui, onMode, onRotateKnife, onSlice, onExplode, onDisintegrate, onReset, onSound }: ControlDockProps) {
   const exploded = ui.stage === 'exploded';
   const dis = ui.disintegrating;
   const locked = ui.busy || ui.slicing || dis;
@@ -88,6 +115,9 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
   } else if (ui.slicing) {
     stateName = 'Slicing';
     stateCode = '…';
+  } else if (ui.customSliced) {
+    stateName = `Carved · ${ui.chunkCount}`;
+    stateCode = '✂';
   } else if (ui.stage === 'sliced') {
     stateName = 'Crown lifted';
     stateCode = 'II';
@@ -100,29 +130,33 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
   }
 
   let sliceLabel = 'Slice';
-  let sliceSub = 'Clean cut below the crown';
+  let sliceSub = 'Cut below the crown';
   if (ui.slicing) {
     sliceLabel = 'Slicing';
-    sliceSub = 'Knife across the crown';
+    sliceSub = 'Knife across crown';
+  } else if (ui.customSliced) {
+    sliceLabel = 'Shake';
+    sliceSub = 'Release cut seeds';
   } else if (ui.stage === 'sliced') {
     sliceLabel = 'Peel';
-    sliceSub = 'Open petals · first wave';
+    sliceSub = 'Open first petals';
   } else if (ui.stage === 'bloom') {
     sliceLabel = 'Peel';
-    sliceSub = 'Open petals · wider still';
+    sliceSub = 'Open wider still';
   } else if (ui.stage === 'empty') {
     sliceLabel = 'Shake';
-    sliceSub = 'Loose the stubborn grains';
+    sliceSub = 'Loose stubborn seeds';
   } else if (exploded) {
     sliceLabel = 'Slice';
-    sliceSub = 'Reform the fruit first';
+    sliceSub = 'Reform fruit first';
   }
 
   const sliceDisabled = exploded || locked;
   const explodeDisabled = ui.busy || ui.slicing || dis;
   const explodeLabel = exploded ? 'Wipe' : ui.busy && !ui.slicing ? 'Priming' : 'Explode';
-  const explodeSub = exploded ? 'Clear the flood & reform' : 'Detonate · flood the lens';
+  const explodeSub = exploded ? 'Clear & reform' : 'Flood the lens';
   const disDisabled = exploded || ui.busy || ui.slicing;
+  const maxChunksReached = ui.chunkCount >= ui.maxChunks;
 
   return (
     <aside className="dock" aria-label="Pomegranate controls">
@@ -130,7 +164,7 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
         <div className="dock__status">
           <div className="dock__eyebrow">
             <span>Specimen</span>
-            <em>{exploded ? 'DET' : `${String(stepIndex + 1).padStart(2, '0')} / 04`}</em>
+            <em>{exploded ? '000' : `${ui.arilsRemaining} / ${ui.arilsTotal}`}</em>
           </div>
           <div className="dock__state-row">
             <strong className="dock__state">{stateName}</strong>
@@ -150,6 +184,65 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
             ))}
           </div>
         </div>
+
+        {/* Segmented Interaction Mode Switcher: Orbit / Pick / Free Knife */}
+        <div className="mode-switch" role="radiogroup" aria-label="Interaction mode">
+          {MODES.map((m) => {
+            const active = ui.mode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`mode-btn ${active ? 'is-active' : ''}`}
+                onClick={() => onMode(m.id)}
+                title={m.title}
+                disabled={exploded}
+              >
+                <span className="mode-btn__icon">{m.icon}</span>
+                <span className="mode-btn__label">{m.label}</span>
+                <kbd className="mode-btn__kbd" aria-hidden="true">
+                  {m.kbd}
+                </kbd>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Contextual sub-bar for Free Knife angle dial or Pick Seed tips */}
+        {!exploded && ui.mode === 'knife' && (
+          <div className="dock__subbar">
+            <button
+              type="button"
+              className="angle-nudge"
+              onClick={() => onRotateKnife(-15)}
+              aria-label="Rotate blade -15 degrees"
+              title="Rotate blade CCW (Q / Scroll)"
+            >
+              −15°
+            </button>
+            <span className="angle-readout">
+              {maxChunksReached ? 'MAX 6 PCS' : `${String(ui.knifeAngleDeg).padStart(3, '0')}°`}
+            </span>
+            <button
+              type="button"
+              className="angle-nudge"
+              onClick={() => onRotateKnife(15)}
+              aria-label="Rotate blade +15 degrees"
+              title="Rotate blade CW (E / Scroll)"
+            >
+              +15°
+            </button>
+          </div>
+        )}
+        {!exploded && ui.mode === 'pick' && (
+          <div className="dock__subbar dock__subbar--pick">
+            <span>
+              {ui.holdingSeed ? 'Scroll / Q·E depth · Fling to splat' : ui.seedsPicked > 0 ? `Picked: ${ui.seedsPicked} · Right-drag orbit` : 'Grab exposed or resting arils'}
+            </span>
+          </div>
+        )}
 
         <div className="dock__divider" aria-hidden="true" />
 
@@ -204,7 +297,7 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
           <span className="dock-toggle__icon">{SparkIcon}</span>
           <span className="dock-toggle__text">
             <span>Disintegrate</span>
-            <small>{dis ? 'Particle veil · on' : 'Particle veil · off'}</small>
+            <small>{dis ? 'Nebula · on' : 'Nebula · off'}</small>
           </span>
           <span className={`switch ${dis ? 'is-on' : ''}`} aria-hidden="true">
             <i />
@@ -233,7 +326,7 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
       </div>
 
       <div className="dock__mobile-status" aria-hidden="true">
-        <span>{stateName}</span>
+        <span>{ui.mode === 'knife' ? `${ui.knifeAngleDeg}°` : ui.mode === 'pick' ? `Picked ${ui.seedsPicked}` : stateName}</span>
         <span className="steps steps--mini">
           {STEPS.map((label, i) => (
             <span key={label} className={`steps__dot ${i <= stepFilled ? 'is-done' : ''} ${i === stepFilled ? 'is-current' : ''}`}>
@@ -241,6 +334,12 @@ export function ControlDock({ ui, onSlice, onExplode, onDisintegrate, onReset, o
             </span>
           ))}
         </span>
+        {ui.mode === 'knife' && !exploded && (
+          <span className="mobile-angle-nudges">
+            <button type="button" onClick={() => onRotateKnife(-20)} aria-label="Rotate blade left">−</button>
+            <button type="button" onClick={() => onRotateKnife(20)} aria-label="Rotate blade right">+</button>
+          </span>
+        )}
       </div>
     </aside>
   );

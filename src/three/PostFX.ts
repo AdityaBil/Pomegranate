@@ -55,6 +55,7 @@ export class PostFX {
   readonly fisheye: ShaderPass;
   private readonly renderPass: RenderPass;
   private readonly output: OutputPass;
+  private lastStrength = 0.085;
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, w: number, h: number, lowPower: boolean) {
     const dpr = renderer.getPixelRatio();
@@ -71,6 +72,23 @@ export class PostFX {
     this.composer.addPass(this.output);
   }
 
+  /**
+   * Maps screen-space pointer NDC (nx, ny) ∈ [-1, 1]² back to the undistorted
+   * camera-space NDC that FisheyeShader sampled when rendering that pixel.
+   * Exact closed-form match for: suv = 0.5 + c * (1 + uStrength * (0.62 + 1.45 * r2)).
+   */
+  unwarpNdc(nx: number, ny: number, out = new THREE.Vector2()): THREE.Vector2 {
+    const cx = nx * 0.5;
+    const cy = ny * 0.5;
+    const r2 = cx * cx + cy * cy;
+    const scale = 1 + this.lastStrength * (0.62 + 1.45 * r2);
+    return out.set(nx * scale, ny * scale);
+  }
+
+  get strength() {
+    return this.lastStrength;
+  }
+
   resize(w: number, h: number, dpr: number) {
     this.composer.setPixelRatio(dpr);
     this.composer.setSize(w, h);
@@ -78,7 +96,9 @@ export class PostFX {
 
   render(dt: number, pulse: number) {
     const u = this.fisheye.uniforms;
-    u.uStrength.value = 0.085 + pulse * 0.29;
+    const s = 0.085 + pulse * 0.29;
+    this.lastStrength = s;
+    u.uStrength.value = s;
     u.uAberration.value = 0.0021 + pulse * 0.036;
     u.uVignette.value = 0.66 - Math.min(0.1, pulse * 0.14);
     this.composer.render(dt);
